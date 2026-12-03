@@ -271,6 +271,31 @@ class StreamPipelineTest : ShouldSpec({
 			factory.produced.first().finalizeCount shouldBe 0
 		}
 
+		should("emit neither the state nor its bookmarks when an insert closed in the background failed") {
+			val factory = RecordingStreamProcessorFactory().apply {
+				onProduced = { it.backgroundInsertError = IllegalStateException("simulated auto-end failure") }
+			}
+			val config = baseConfig.copy(stateCommentKey = "_singer_state")
+			val conn: TargetConnection = mockk {
+				every { listTables() } returns listOf("users")
+				every { getDatabase() } returns "db"
+			}
+			val queries = conn.captureRunQueries { q ->
+				if (q.startsWith("SELECT name, comment FROM system.tables")) QueryResult(listOf(listOf("users", "")), 1)
+				else QueryResult(emptyList(), 0)
+			}
+			val out = StringWriter()
+			val input = listOf(schemaUsers, record("users", 1), """{"type":"STATE","value":{"bookmarks":{"users":1}}}""")
+				.joinToString("\n", postfix = "\n").byteInputStream()
+
+			shouldThrow<IllegalStateException> {
+				StreamPipeline.forConfig(config, connectionFor(config, conn), streamProcessorFactory = factory.asFactory()).run(input, out)
+			}.message shouldContain "simulated auto-end failure"
+
+			out.toString() shouldBe ""
+			queries.queries.filter { it.startsWith("ALTER") } shouldBe emptyList()
+		}
+
 		should("propagates cleanFirst from the SCHEMA message to the factory") {
 			val factory = RecordingStreamProcessorFactory()
 			runWith(factory, schema("users", cleanFirst = true))

@@ -91,6 +91,49 @@ The fields available to be specified in the config file.
   rows, which stay on disk until their part is rewritten. At the end of the run, each table of the run's streams whose deleted rows make up at
   least this share of its rows on disk gets `ALTER TABLE … APPLY DELETED MASK`, which only rewrites its parts holding deleted rows. Below
   it, the rows wait for a merge or a later run. `0` removes them whenever there are any. Default `0.05`
+* `state_comment_key`: Keep each stream's bookmark in the comment of its root table, under this key, instead of in the emitted state.
+  See [Bookmarks in table comments](#bookmarks-in-table-comments). Default: unset, STATE messages are emitted as received
+
+### Bookmarks in table comments
+
+With `state_comment_key` set, the target handles each STATE message as follows, once the pending rows are committed:
+
+* Each entry of `bookmarks` (`{"bookmarks": {"<stream>": <bookmark>, …}}`, the usual Singer layout) whose stream has a root table is
+  written into that table's comment when it changed, and removed from the emitted state.
+* An entry whose stream is no longer in `bookmarks` (the tap dropped its bookmark, to sync it from scratch for instance) is removed from
+  the comment of the table it names: the comments always hold the bookmarks of the last state. A state without `bookmarks` changes no
+  comment.
+* The bookmarks of the streams whose root table ACTIVE_STREAMS renamed to `_dropped_<table>` in the run are removed from the emitted
+  state too: when such a stream comes back, its new table is fully synced.
+* Everything else is emitted as received: other keys (`currently_syncing`…), a state without `bookmarks`, the bookmarks of streams
+  without a table.
+
+The comment is a JSON object with one entry per key. Child tables get none:
+
+```json
+{"_singer_state": {"stream": "tickets", "table": "tickets", "bookmark": {"updated_at": "2026-01-02T00:00:00Z"}}}
+```
+
+`table` is the name of the root table the entry was written into: it differs from the stream when the name is over 64 characters,
+shortened with a hash. An entry only counts on the table it names. The target replaces only its own entry, and replaces a comment that is
+not a JSON object. Several pipelines writing into one database use one key each, for instance the name of the table where the
+orchestrator saves their state.
+
+To start a run, the orchestrator rebuilds the state from what it saved and from the entries of its key that name the table holding them.
+A table's bookmark therefore lives and dies with it:
+
+* `EXCHANGE TABLES`, `RENAME TABLE` to another database under the same name, and `BACKUP`/`RESTORE` keep the comment, and so the
+  bookmark.
+* The `_dropped_` and `_archived_` tables, and copies under another name, keep the comment, but give their stream no bookmark.
+* `CREATE TABLE … AS SELECT` and `INSERT … SELECT` into a new table don't copy the comment: the stream is then fully synced.
+  `CREATE TABLE … AS` copies the structure with the comment: a copy under the stream's table name gets the bookmark without the rows,
+  so fill it with `INSERT … SELECT` or clear its comment.
+* To sync a stream from scratch, drop its table or clear its comment (`ALTER TABLE … MODIFY COMMENT ''`). `TRUNCATE TABLE` keeps the
+  comment, and so the bookmark.
+
+Never rename a stream's tables under another name: only the target does, when it sets them aside as `_dropped_` or `_archived_`.
+
+The target's ClickHouse user needs the `ALTER MODIFY COMMENT` privilege.
 
 ## Singer specification extension
 

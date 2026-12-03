@@ -66,7 +66,10 @@ sealed interface TargetMessage {
 	}
 
 	data class State(
-		/** Generic Jackson tree (Map / List / primitive / null). Re-serialized verbatim on output. */
+		/**
+		 * Generic Jackson tree (Map / List / primitive / null). Re-serialized on output: as received, unless
+		 * `state_comment_key` moves bookmarks into table comments (see [StateComments]).
+		 */
 		val value: Any?,
 	) : TargetMessage {
 		override val type = TYPE_STATE

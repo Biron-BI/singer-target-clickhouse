@@ -25,8 +25,13 @@ internal class RecordingStreamProcessorFactory {
 
 		var processRecordError: Throwable? = null
 
+		/** Reported through the last record's `abort` when committing, like an insert that failed when closed in the background. */
+		var backgroundInsertError: Throwable? = null
+		private var abort: ((Throwable) -> Unit)? = null
+
 		override fun processRecord(row: RecordRow, messageCount: Int, abort: (Throwable) -> Unit) {
 			recordedRecords += RecordedRecord(row, messageCount)
+			this.abort = abort
 			processRecordError?.let { throw it }
 		}
 
@@ -34,6 +39,7 @@ internal class RecordingStreamProcessorFactory {
 
 		override fun commitPendingChanges() {
 			commitCount++
+			backgroundInsertError?.let { error -> abort?.invoke(error) }
 		}
 
 		override fun finalizeProcessing() {

@@ -28,6 +28,8 @@ data class TargetConfig(
 	val finalizeConcurrency: Int = 3,
 	val extraActiveTables: Set<String> = emptySet(),
 	val ignoreActiveStreams: Boolean = false,
+	/** When set, each stream's bookmark is kept in its root table's comment under this key: see [StateComments]. */
+	val stateCommentKey: String? = null,
 ) {
 	companion object {
 		private val objectMapper = jsonMapper {

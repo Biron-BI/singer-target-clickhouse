@@ -49,7 +49,11 @@ class StreamPipeline private constructor(
 	fun run(input: InputStream, output: Writer, streamsToReplace: List<String> = emptyList()) {
 		// Logged once here, not per message: ACTIVE_STREAMS can repeat many times in a run.
 		if (config.ignoreActiveStreams) logger.info { "ignore_active_streams is set: ACTIVE_STREAMS messages will be skipped." }
-		val state = ProcessingState(streamsToReplace.toMutableList(), ch.listTables().toMutableList())
+		val stateComments = config.stateCommentKey?.takeIf { it.isNotBlank() }?.let { key ->
+			logger.info { "state_comment_key is set: each stream's bookmark is kept in its root table's comment, under [$key]." }
+			StateComments(ch, key, config.subtableSeparator).apply { reload() }
+		}
+		val state = ProcessingState(streamsToReplace.toMutableList(), ch.listTables().toMutableList(), stateComments)
 		val processors = linkedMapOf<String, StreamProcessor>()
 		val errSink = ErrorSink()
 		val queue = ArrayBlockingQueue<ParseSignal>(PARSE_QUEUE_CAPACITY)
@@ -57,7 +61,7 @@ class StreamPipeline private constructor(
 
 		try {
 			consumeMessages(queue, errSink) { msg, lineCount ->
-				processLine(msg, processors, state, lineCount, output, errSink::abort)
+				processLine(msg, processors, state, lineCount, output, errSink)
 			}
 		} finally {
 			producerThread.apply {
@@ -149,14 +153,14 @@ class StreamPipeline private constructor(
 		state: ProcessingState,
 		lineCount: Int,
 		output: Writer,
-		abort: (Throwable) -> Unit,
+		errSink: ErrorSink,
 	) {
 		when (msg) {
 			is TargetMessage.Schema -> handleSchema(msg, processors, state)
-			is TargetMessage.Record -> requireProcessor(processors, msg.stream).processRecord(msg.row, lineCount, abort)
+			is TargetMessage.Record -> requireProcessor(processors, msg.stream).processRecord(msg.row, lineCount, errSink::abort)
 			is TargetMessage.DeletedRecord -> requireProcessor(processors, msg.stream).processDeletedRecord(msg.row)
-			is TargetMessage.State -> handleState(msg, processors, output)
-			is TargetMessage.ActiveStreams -> if (!config.ignoreActiveStreams) handleActiveStreams(msg)
+			is TargetMessage.State -> handleState(msg, processors, state, output, errSink)
+			is TargetMessage.ActiveStreams -> if (!config.ignoreActiveStreams) handleActiveStreams(msg, state)
 			is TargetMessage.Unknown -> logger.warn {
 				"Message type not handled at line $lineCount starting with [${msg.raw.take(50)}]"
 			}
@@ -182,27 +186,37 @@ class StreamPipeline private constructor(
 		}
 		processors[msg.stream] = streamProcessorFactory(ch, meta, config, msg.cleanFirst, state.existingTables, msg.reader.cleaningColumnSlot)
 		state.refreshExistingTables(ch)
+		// The root table may have just been created or recreated (`--update-streams`, `clean_first`) without a comment.
+		state.stateComments?.reload()
 	}
 
 	private fun handleState(
 		msg: TargetMessage.State,
 		processors: MutableMap<String, StreamProcessor>,
+		state: ProcessingState,
 		output: Writer,
+		errSink: ErrorSink,
 	) {
 		logger.info { "Received state message. Commit pending changes..." }
 		processors.values.forEach { it.commitPendingChanges() }
-		output.write(outMapper.writeValueAsString(msg.value))
+		// An insert closed in the background for inactivity may have failed while the target waited for this message,
+		// or while the commit waited for it: its rows are lost, so this state must go nowhere. The run stops on that error.
+		if (errSink.thrownOrNull() != null) return
+		// After the commit, so that a comment never holds a bookmark whose rows are not in the table yet.
+		val value = state.stateComments?.moveBookmarks(msg.value) ?: msg.value
+		output.write(outMapper.writeValueAsString(value))
 		output.write("\n")
 		output.flush()
 	}
 
-	private fun handleActiveStreams(msg: TargetMessage.ActiveStreams) {
+	private fun handleActiveStreams(msg: TargetMessage.ActiveStreams, state: ProcessingState) {
 		ch.listTables().forEach { table ->
 			if (table.startsWith(TargetConnection.DROPPED_TABLE_PREFIX)) return@forEach
 			if (table.startsWith(TargetConnection.ARCHIVED_TABLE_PREFIX)) return@forEach
 			if (table in config.extraActiveTables) return@forEach
 			if (table in msg.streams || table.substringBefore(config.subtableSeparator) in msg.streams) return@forEach
 			ch.renameObsoleteTable(table)
+			state.stateComments?.tableRenamed(table)
 		}
 	}
 }
@@ -221,6 +235,8 @@ private class ErrorSink {
 private class ProcessingState(
 	private val streamsToReplace: MutableList<String>,
 	val existingTables: MutableList<String>,
+	/** Null unless `state_comment_key` is set. */
+	val stateComments: StateComments?,
 ) {
 	/** Root and child tables of every SCHEMA message received: the only ones whose deleted rows the run may reclaim. */
 	val runTables: MutableSet<String> = linkedSetOf()

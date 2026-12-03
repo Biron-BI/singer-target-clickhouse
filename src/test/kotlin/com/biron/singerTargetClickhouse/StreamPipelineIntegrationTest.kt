@@ -33,6 +33,7 @@ import org.springframework.jdbc.core.queryForObject
 import org.springframework.jdbc.datasource.DriverManagerDataSource
 import org.testcontainers.clickhouse.ClickHouseContainer
 import java.io.BufferedWriter
+import java.io.InputStream
 import java.io.OutputStreamWriter
 import java.io.PipedInputStream
 import java.io.PipedOutputStream
@@ -97,6 +98,9 @@ class StreamPipelineIntegrationTest : ShouldSpec({
 		.setSerializationInclusion(JsonInclude.Include.NON_NULL)
 		.setPropertyNamingStrategy(PropertyNamingStrategies.SNAKE_CASE)
 
+	/** For Singer messages built as maps: unlike [jsonMapper], keeps null values. */
+	val messageMapper = jacksonObjectMapper()
+
 	fun writeConfig(config: TestTargetConfig): Path =
 		fs.createFileWithContent("/tmp/test-config-${configCounter.incrementAndGet()}.json", jsonMapper.writeValueAsString(config))
 
@@ -111,19 +115,36 @@ class StreamPipelineIntegrationTest : ShouldSpec({
 	data class RunResult(val stateFile: Path)
 
 	fun runTarget(
-		inputFile: String,
-		configFile: Path = writeConfig(baseConfig),
-		updateStreams: List<String> = emptyList(),
+		input: InputStream,
+		configFile: Path,
+		updateStreams: List<String>,
 	): RunResult {
 		val cfg = toTargetConfig(configFile)
 		val stateFile = newStateFile()
-		Path(dataDir, inputFile).inputStream().use { input ->
+		input.use {
 			BufferedWriter(OutputStreamWriter(Files.newOutputStream(stateFile), StandardCharsets.UTF_8)).use { writer ->
-				StreamPipeline.forConfig(cfg).run(input, writer, updateStreams)
+				StreamPipeline.forConfig(cfg).run(it, writer, updateStreams)
 			}
 		}
 		return RunResult(stateFile)
 	}
+
+	fun runTarget(
+		inputFile: String,
+		configFile: Path = writeConfig(baseConfig),
+		updateStreams: List<String> = emptyList(),
+	): RunResult = runTarget(Path(dataDir, inputFile).inputStream(), configFile, updateStreams)
+
+	/** Runs the target on [messages], one JSON message each, serialized here. */
+	fun runTargetOn(
+		messages: List<Map<String, Any?>>,
+		configFile: Path = writeConfig(baseConfig),
+		updateStreams: List<String> = emptyList(),
+	): RunResult = runTarget(
+		messages.joinToString("\n", postfix = "\n") { messageMapper.writeValueAsString(it) }.byteInputStream(),
+		configFile,
+		updateStreams,
+	)
 
 	val db = baseConfig.database
 
@@ -1035,6 +1056,147 @@ class StreamPipelineIntegrationTest : ShouldSpec({
 			}.message shouldContain "Key [e1] of `events` is stored in 2 partitions"
 		}
 	}
+
+	context("state_comment_key") {
+		val key = "_singer_state"
+		val config = writeConfig(baseConfig.copy(stateCommentKey = key))
+
+		fun schema(stream: String, cleanFirst: Boolean = false) = mapOf(
+			"type" to "SCHEMA",
+			"stream" to stream,
+			"schema" to mapOf(
+				"type" to listOf("null", "object"),
+				"properties" to mapOf(
+					"id" to mapOf("type" to listOf("integer")),
+					"tags" to mapOf(
+						"type" to listOf("null", "array"),
+						"items" to mapOf("type" to "object", "properties" to mapOf("name" to mapOf("type" to "string"))),
+					),
+				),
+			),
+			"key_properties" to listOf("id"),
+			"clean_first" to cleanFirst,
+		)
+
+		fun record(stream: String, id: Int) =
+			mapOf("type" to "RECORD", "stream" to stream, "record" to mapOf("id" to id, "tags" to listOf(mapOf("name" to "t$id"))))
+
+		fun state(vararg bookmarks: Pair<String, Any?>, currentlySyncing: String? = null) =
+			mapOf("type" to "STATE", "value" to mapOf("bookmarks" to mapOf(*bookmarks), "currently_syncing" to currentlySyncing))
+
+		fun activeStreams(vararg streams: String) = mapOf("type" to "ACTIVE_STREAMS", "streams" to streams.toList())
+
+		fun comment(table: String): String = jdbcTemplate.queryForObject<String>(
+			"SELECT comment FROM system.tables WHERE database = '$db' AND name = '$table'",
+		)
+
+		fun stateComment(stream: String, bookmark: String, table: String = stream) =
+			"""{"$key":{"stream":"$stream","table":"$table","bookmark":$bookmark}}"""
+
+		should("keep each stream's bookmark in its root table's comment, and emit the rest of the state") {
+			jdbcTemplate.execute("CREATE VIEW $db.a_view AS SELECT 1")
+
+			val result = runTargetOn(
+				listOf(
+					schema("tickets"), record("tickets", 1), record("tickets", 2),
+					state(
+						"tickets" to mapOf("updated_at" to "2026-01-02T00:00:00Z"),
+						"absent" to mapOf("x" to 1),
+						"a_view" to 1,
+						currentlySyncing = "tickets",
+					),
+				),
+				config,
+			)
+
+			comment("tickets") shouldBe stateComment("tickets", """{"updated_at":"2026-01-02T00:00:00Z"}""")
+			comment("tickets__tags") shouldBe ""
+			result.stateFile.readLines() shouldBe listOf(
+				"""{"bookmarks":{"absent":{"x":1},"a_view":1},"currently_syncing":"tickets"}""",
+			)
+			queryCount("tickets") shouldBe 2
+		}
+
+		should("keep the entries of other keys, and store any bookmark value as it is") {
+			runTargetOn(listOf(schema("tickets"), state("tickets" to 1)), config)
+			jdbcTemplate.execute(
+				"""ALTER TABLE $db.tickets MODIFY COMMENT '{"other_key":{"stream":"tickets","bookmark":"x"},"$key":{"stream":"tickets","bookmark":1}}'""",
+			)
+			val bookmark = mapOf("cursor" to "it's a \\ \"quoted\" é\nvalue", "at" to listOf(1.5, null, true))
+
+			val result = runTargetOn(listOf(schema("tickets"), state("tickets" to bookmark)), config)
+
+			messageMapper.readValue(comment("tickets"), Map::class.java) shouldBe mapOf(
+				"other_key" to mapOf("stream" to "tickets", "bookmark" to "x"),
+				key to mapOf("stream" to "tickets", "table" to "tickets", "bookmark" to bookmark),
+			)
+			result.stateFile.readLines() shouldBe listOf("""{"bookmarks":{},"currently_syncing":null}""")
+		}
+
+		should("write the bookmark of a stream that sent no SCHEMA in the run, when its table exists") {
+			runTargetOn(listOf(schema("tickets"), state("tickets" to 1)), config)
+
+			runTargetOn(listOf(schema("orders"), state("tickets" to 2, "orders" to 3)), config)
+
+			comment("tickets") shouldBe stateComment("tickets", "2")
+			comment("orders") shouldBe stateComment("orders", "3")
+		}
+
+		should("write an unchanged bookmark again into a table recreated by --update-streams or clean_first") {
+			val messages = listOf(schema("tickets"), record("tickets", 1), state("tickets" to 1))
+			runTargetOn(messages, config)
+
+			runTargetOn(messages, config, updateStreams = listOf("tickets"))
+			comment("tickets") shouldBe stateComment("tickets", "1")
+
+			runTargetOn(listOf(schema("tickets", cleanFirst = true), record("tickets", 1), state("tickets" to 1)), config)
+			comment("tickets") shouldBe stateComment("tickets", "1")
+		}
+
+		should("remove from its table's comment the bookmark the tap dropped from its state") {
+			runTargetOn(listOf(schema("tickets"), schema("orders"), state("tickets" to 1, "orders" to 2)), config)
+
+			val result = runTargetOn(listOf(state("tickets" to 1, "orders" to 2), state("tickets" to 1)), config)
+
+			comment("tickets") shouldBe stateComment("tickets", "1")
+			comment("orders") shouldBe ""
+			result.stateFile.readLines() shouldBe List(2) { """{"bookmarks":{},"currently_syncing":null}""" }
+		}
+
+		should("set aside the bookmark of a table renamed under another name") {
+			runTargetOn(listOf(schema("tickets"), state("tickets" to 1)), config)
+			jdbcTemplate.execute("RENAME TABLE $db.tickets TO $db.tickets_bak, $db.tickets__tags TO $db.tickets_bak__tags")
+
+			// The orchestrator ignores the entry of tickets_bak, which names another table: the stream restarts from scratch.
+			runTargetOn(listOf(schema("tickets"), state(), record("tickets", 1), state("tickets" to 2)), config)
+
+			comment("tickets_bak") shouldBe stateComment("tickets", "1")
+			comment("tickets") shouldBe stateComment("tickets", "2")
+		}
+
+		should("drop from the state the bookmark of a stream whose table ACTIVE_STREAMS renamed as dropped") {
+			runTargetOn(
+				listOf(schema("tickets"), schema("orders"), record("orders", 1), state("tickets" to 1, "orders" to 2)),
+				config,
+			)
+
+			val result = runTargetOn(
+				listOf(activeStreams("tickets"), schema("tickets"), state("tickets" to 3, "orders" to 2)),
+				config,
+			)
+
+			result.stateFile.readLines() shouldBe listOf("""{"bookmarks":{},"currently_syncing":null}""")
+			comment("tickets") shouldBe stateComment("tickets", "3")
+			comment("_dropped_orders") shouldBe stateComment("orders", "2")
+		}
+
+		should("leave the state as it is when state_comment_key is not set") {
+			val result = runTargetOn(listOf(schema("tickets"), state("tickets" to 1)))
+
+			comment("tickets") shouldBe ""
+			result.stateFile.readLines() shouldBe listOf("""{"bookmarks":{"tickets":1},"currently_syncing":null}""")
+		}
+	}
 })
 
 private data class TestTargetConfig(
@@ -1049,4 +1211,5 @@ private data class TestTargetConfig(
 	val translateValues: Boolean = false,
 	val subtableSeparator: String? = null,
 	val deletedRowsReclaimRatio: Double? = null,
+	val stateCommentKey: String? = null,
 )
