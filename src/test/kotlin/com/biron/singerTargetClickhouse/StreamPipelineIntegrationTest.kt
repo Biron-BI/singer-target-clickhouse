@@ -1117,7 +1117,7 @@ class StreamPipelineIntegrationTest : ShouldSpec({
 			queryCount("tickets") shouldBe 2
 		}
 
-		should("keep the entries of other keys, and store any bookmark value as it is") {
+		should("keep the keys of the comment that hold no bookmark entry, and store any bookmark value as it is") {
 			runTargetOn(listOf(schema("tickets"), state("tickets" to 1)), config)
 			jdbcTemplate.execute(
 				"""ALTER TABLE $db.tickets MODIFY COMMENT '{"other_key":{"stream":"tickets","bookmark":"x"},"$key":{"stream":"tickets","bookmark":1}}'""",
@@ -1133,13 +1133,43 @@ class StreamPipelineIntegrationTest : ShouldSpec({
 			result.stateFile.readLines() shouldBe listOf("""{"bookmarks":{},"currently_syncing":null}""")
 		}
 
-		should("write the bookmark of a stream that sent no SCHEMA in the run, when its table exists") {
+		should("leave alone the comment of a stream outside the run, and drop its bookmark from the state when its table exists") {
 			runTargetOn(listOf(schema("tickets"), state("tickets" to 1)), config)
 
-			runTargetOn(listOf(schema("orders"), state("tickets" to 2, "orders" to 3)), config)
+			val result = runTargetOn(listOf(schema("orders"), state("tickets" to 2, "orders" to 3)), config)
+
+			comment("tickets") shouldBe stateComment("tickets", "1")
+			comment("orders") shouldBe stateComment("orders", "3")
+			result.stateFile.readLines() shouldBe listOf("""{"bookmarks":{},"currently_syncing":null}""")
+		}
+
+		should("write the bookmark of a stream listed in ACTIVE_STREAMS that sent no SCHEMA in the run") {
+			runTargetOn(listOf(schema("tickets"), state("tickets" to 1)), config)
+
+			runTargetOn(listOf(activeStreams("tickets", "orders"), schema("orders"), state("tickets" to 2, "orders" to 3)), config)
 
 			comment("tickets") shouldBe stateComment("tickets", "2")
 			comment("orders") shouldBe stateComment("orders", "3")
+		}
+
+		should("keep a single bookmark entry in the comment of a stream of the run, the one of the last pipeline that synced it") {
+			val otherKey = "_singer_state_other"
+			val otherConfig = writeConfig(baseConfig.copy(stateCommentKey = otherKey))
+			runTargetOn(listOf(schema("tickets"), schema("orders"), state("tickets" to 1, "orders" to 2)), config)
+
+			runTargetOn(listOf(schema("orders"), state("orders" to 2)), otherConfig)
+			comment("orders") shouldBe """{"$otherKey":{"stream":"orders","table":"orders","bookmark":2}}"""
+
+			// A stale entry of another key next to the live one, as pipelines sharing a database left them before.
+			jdbcTemplate.execute(
+				"""ALTER TABLE $db.tickets MODIFY COMMENT '{"note":"x","$key":{"stream":"tickets","table":"tickets","bookmark":1},""" +
+					""""$otherKey":{"stream":"tickets","table":"tickets","bookmark":0}}'""",
+			)
+			// The bookmark of tickets is unchanged: only the entry of the other key goes away.
+			runTargetOn(listOf(schema("tickets"), state("tickets" to 1)), config)
+
+			comment("tickets") shouldBe """{"note":"x","$key":{"stream":"tickets","table":"tickets","bookmark":1}}"""
+			comment("orders") shouldBe """{"$otherKey":{"stream":"orders","table":"orders","bookmark":2}}"""
 		}
 
 		should("write an unchanged bookmark again into a table recreated by --update-streams or clean_first") {
@@ -1153,13 +1183,20 @@ class StreamPipelineIntegrationTest : ShouldSpec({
 			comment("tickets") shouldBe stateComment("tickets", "1")
 		}
 
-		should("remove from its table's comment the bookmark the tap dropped from its state") {
-			runTargetOn(listOf(schema("tickets"), schema("orders"), state("tickets" to 1, "orders" to 2)), config)
+		should("remove from its table's comment the bookmark the tap dropped from its state, for a stream of the run only") {
+			runTargetOn(
+				listOf(schema("tickets"), schema("orders"), schema("products"), state("tickets" to 1, "orders" to 2, "products" to 3)),
+				config,
+			)
 
-			val result = runTargetOn(listOf(state("tickets" to 1, "orders" to 2), state("tickets" to 1)), config)
+			val result = runTargetOn(
+				listOf(schema("tickets"), schema("orders"), state("tickets" to 1, "orders" to 2), state("tickets" to 1)),
+				config,
+			)
 
 			comment("tickets") shouldBe stateComment("tickets", "1")
 			comment("orders") shouldBe ""
+			comment("products") shouldBe stateComment("products", "3")
 			result.stateFile.readLines() shouldBe List(2) { """{"bookmarks":{},"currently_syncing":null}""" }
 		}
 

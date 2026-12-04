@@ -48,7 +48,7 @@ class StreamPipeline private constructor(
 
 	fun run(input: InputStream, output: Writer, streamsToReplace: List<String> = emptyList()) {
 		// Logged once here, not per message: ACTIVE_STREAMS can repeat many times in a run.
-		if (config.ignoreActiveStreams) logger.info { "ignore_active_streams is set: ACTIVE_STREAMS messages will be skipped." }
+		if (config.ignoreActiveStreams) logger.info { "ignore_active_streams is set: ACTIVE_STREAMS messages will rename no table." }
 		val stateComments = config.stateCommentKey?.takeIf { it.isNotBlank() }?.let { key ->
 			logger.info { "state_comment_key is set: each stream's bookmark is kept in its root table's comment, under [$key]." }
 			StateComments(ch, key, config.subtableSeparator).apply { reload() }
@@ -160,7 +160,11 @@ class StreamPipeline private constructor(
 			is TargetMessage.Record -> requireProcessor(processors, msg.stream).processRecord(msg.row, lineCount, errSink::abort)
 			is TargetMessage.DeletedRecord -> requireProcessor(processors, msg.stream).processDeletedRecord(msg.row)
 			is TargetMessage.State -> handleState(msg, processors, state, output, errSink)
-			is TargetMessage.ActiveStreams -> if (!config.ignoreActiveStreams) handleActiveStreams(msg, state)
+			is TargetMessage.ActiveStreams -> {
+				// Even when ignore_active_streams is set: it only turns off the renames, the listed streams are still synced.
+				state.stateComments?.streamsInRun(msg.streams)
+				if (!config.ignoreActiveStreams) handleActiveStreams(msg, state)
+			}
 			is TargetMessage.Unknown -> logger.warn {
 				"Message type not handled at line $lineCount starting with [${msg.raw.take(50)}]"
 			}
@@ -177,6 +181,7 @@ class StreamPipeline private constructor(
 	) {
 		processors[msg.stream]?.commitPendingChanges()
 		logger.info { "[${msg.stream}]: Received schema message." }
+		state.stateComments?.streamsInRun(listOf(msg.stream))
 		val meta = msg.meta
 		state.runTables += streamTableNames(meta)
 		if (state.consumeReplaceFor(meta.prop)) {

@@ -8,28 +8,28 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 private val logger = KotlinLogging.logger {}
 
 /**
- * Keeps each stream's Singer bookmark in the comment of its root table, under [key] (`state_comment_key`).
+ * Keeps the Singer bookmark of each stream of the run in the comment of its root table, under [key] (`state_comment_key`).
  *
- * The comment is a JSON object with one entry per key,
- * `{"<key>": {"stream": "<stream>", "table": "<root table>", "bookmark": <bookmark>}}`. An entry only counts on the
- * table it names: the bookmark moves along with the table as long as it keeps its name (`EXCHANGE TABLES`, `RENAME` to
- * another database, `BACKUP`/`RESTORE`), goes away with it, and is set aside when the table is renamed or copied under
- * another name. The entries of other keys are kept as they are.
+ * The comment is a JSON object whose bookmark entry, `{"<key>": {"stream": "<stream>", "table": "<root table>", "bookmark":
+ * <bookmark>}}`, is the one of the last pipeline that synced the stream. An entry only counts on the table it names: the
+ * bookmark moves along with the table as long as it keeps its name (`EXCHANGE TABLES`, `RENAME` to another database,
+ * `BACKUP`/`RESTORE`), goes away with it, and is set aside when the table is renamed or copied under another name.
  *
- * Only `bookmarks.<stream>` entries whose root table exists leave the state: the rest of it (other keys, bookmarks
- * of streams without a table) is emitted as before, and the orchestrator keeps storing it. A bookmark the tap drops
- * from its state leaves the comment too.
+ * Only the comments of the streams of the run change: those that received a SCHEMA, or are listed in an ACTIVE_STREAMS
+ * message. Each ends up with the bookmark of the last state under [key], or none, and without the bookmark entries of
+ * other keys; its other keys are kept. Only `bookmarks.<stream>` entries whose root table exists leave the state: the
+ * rest of it (other keys, bookmarks of streams without a table) is emitted as before, and the orchestrator keeps storing
+ * it.
  */
 internal class StateComments(
 	private val ch: TargetConnection,
 	private val key: String,
 	private val subtableSeparator: String,
 ) {
-	/**
-	 * A table's comment: its JSON object and the serialized entry under [key], when it has them, and the entry's stream
-	 * when the entry names this very table, the only case where it counts.
-	 */
-	private class Comment(val json: Map<String, Any?>?, val entry: String?, val liveStream: String?)
+	/** A table's comment: its JSON object when it is one, serialized once to compare it with the comment a state calls for. */
+	private class Comment(val json: Map<String, Any?>?) {
+		val serialized: String? by lazy(LazyThreadSafetyMode.NONE) { json?.let(mapper::writeValueAsString) }
+	}
 
 	/**
 	 * Every MergeTree-family table of the database (the only ones the target creates), with what its comment holds.
@@ -40,19 +40,16 @@ internal class StateComments(
 	/** Root tables this run renamed to `_dropped_`: their stream left the source, so its bookmark leaves the state. */
 	private val renamedTables = HashSet<String>()
 
+	/** The streams of the run, with their root table name: the only ones whose comment the target changes. */
+	private val runStreams = LinkedHashMap<String, String>()
+
 	fun reload() {
 		tables.clear()
 		ch.runQuery(
 			"SELECT name, comment FROM system.tables " +
 				"WHERE database = ${sqlStringLiteral(ch.getDatabase())} AND engine LIKE '%MergeTree'",
 		).data
-			.forEach { row ->
-				val table = row[0].toString()
-				val json = parseObject(row[1]?.toString().orEmpty())
-				val entry = json?.get(key)
-				val liveStream = (entry as? Map<*, *>)?.takeIf { it[TABLE] == table }?.get(STREAM) as? String
-				tables[table] = Comment(json, entry?.let(mapper::writeValueAsString), liveStream)
-			}
+			.forEach { row -> tables[row[0].toString()] = Comment(parseObject(row[1]?.toString().orEmpty())) }
 	}
 
 	fun tableRenamed(table: String) {
@@ -60,52 +57,53 @@ internal class StateComments(
 		renamedTables += table
 	}
 
+	/** [streams] received a SCHEMA, or are listed in an ACTIVE_STREAMS message: they are streams of the run. */
+	fun streamsInRun(streams: Collection<String>) {
+		streams.forEach { runStreams.getOrPut(it) { rootTableName(it) } }
+	}
+
 	/**
-	 * Writes each `bookmarks.<stream>` of [state] whose root table exists into that table's comment, unless it already
-	 * holds it, removes from the comments the entries of the streams that `bookmarks` no longer holds, and returns
-	 * [state] without the bookmarks written. A state that is not an object, or has no `bookmarks` object, is returned
-	 * as it is, and changes no comment.
+	 * Settles the comment of each stream of the run whose root table exists on the `bookmarks` of [state], and returns
+	 * [state] without the bookmarks of the streams whose root table exists, in the run or not, or was renamed to
+	 * `_dropped_`. A state that is not an object, or has no `bookmarks` object, is returned as it is, and changes no
+	 * comment.
 	 */
 	fun moveBookmarks(state: Any?): Any? {
 		val stateObject = state as? Map<*, *> ?: return state
 		val bookmarks = stateObject[BOOKMARKS] as? Map<*, *> ?: return state
-		val kept = LinkedHashMap<Any?, Any?>()
-		bookmarks.forEach { (stream, bookmark) ->
-			val table = rootTableName(stream.toString())
-			when {
-				table in tables -> writeIfChanged(table, stream.toString(), bookmark)
-				table in renamedTables -> Unit
-				else -> kept[stream] = bookmark
-			}
+		runStreams.forEach { (stream, table) -> if (table in tables) settle(table, stream, bookmarks) }
+		val kept = bookmarks.filterKeys { stream ->
+			rootTableName(stream.toString()).let { it !in tables && it !in renamedTables }
 		}
-		removeEntriesNotIn(bookmarks.keys.mapTo(HashSet()) { it.toString() })
 		return LinkedHashMap(stateObject).apply { put(BOOKMARKS, kept) }
 	}
 
 	/**
-	 * The tap dropped the bookmarks of the streams left out of [streams] (to sync them from scratch, for instance): their
-	 * entries leave the comments, so that the comments always hold the bookmarks of the last state, as the
-	 * orchestrator's state table did. An entry set aside on a table renamed or copied under another name stays.
+	 * Gives the comment of [table], root table of [stream], a single bookmark entry, under [key], holding the bookmark of
+	 * [stream] in [bookmarks]; or none, when the tap dropped it (to sync the stream from scratch, for instance). The
+	 * bookmark entries of other keys go away: the last pipeline that synced the stream owns its bookmark. The comment is
+	 * rewritten only when it changes as a whole, so that a stale entry goes away even when the bookmark is unchanged.
 	 */
-	private fun removeEntriesNotIn(streams: Set<String>) {
-		tables.filterValues { it.liveStream != null && it.liveStream !in streams }.forEach { (table, comment) ->
-			val json = LinkedHashMap(comment.json.orEmpty()).apply { remove(key) }
-			logger.info { "[${comment.liveStream}]: its bookmark left the state, removing it from the comment of `$table`" }
-			ch.runQuery("ALTER TABLE `$table` MODIFY COMMENT ${sqlStringLiteral(if (json.isEmpty()) "" else mapper.writeValueAsString(json))}")
-			tables[table] = Comment(json.takeIf { it.isNotEmpty() }, null, null)
-		}
-	}
-
-	private fun writeIfChanged(table: String, stream: String, bookmark: Any?) {
+	private fun settle(table: String, stream: String, bookmarks: Map<*, *>) {
 		val current = tables.getValue(table)
-		val entry = linkedMapOf(STREAM to stream, TABLE to table, "bookmark" to bookmark)
-		val serializedEntry = mapper.writeValueAsString(entry)
-		if (serializedEntry == current.entry) return
+		val hasBookmark = bookmarks.containsKey(stream)
+		val json = LinkedHashMap(current.json.orEmpty())
+		// Put first, so that the entry keeps its place in the comment.
+		if (hasBookmark) json[key] = linkedMapOf(STREAM to stream, TABLE to table, BOOKMARK to bookmarks[stream])
+		val removed = json.filter { (k, v) -> (k != key || !hasBookmark) && isBookmarkEntry(v) }.keys
+		json.keys -= removed
+		// A comment that is not a JSON object holds no bookmark entry: it is only replaced to write one.
+		if (json.isEmpty() && current.json.isNullOrEmpty()) return
+		val serialized = mapper.writeValueAsString(json)
+		if (serialized == current.serialized) return
 
-		val json = LinkedHashMap(current.json.orEmpty()).apply { put(key, entry) }
-		logger.debug { "[$stream]: writing bookmark in the comment of `$table`" }
-		ch.runQuery("ALTER TABLE `$table` MODIFY COMMENT ${sqlStringLiteral(mapper.writeValueAsString(json))}")
-		tables[table] = Comment(json, serializedEntry, stream)
+		if (key in removed) logger.info { "[$stream]: its bookmark left the state, removing it from the comment of `$table`" }
+		(removed - key).takeIf { it.isNotEmpty() }?.let { others ->
+			logger.info { "[$stream]: removing the bookmark entries of other keys ${others.joinToString()} from the comment of `$table`" }
+		}
+		if (hasBookmark && json[key] != current.json?.get(key)) logger.debug { "[$stream]: writing bookmark in the comment of `$table`" }
+		ch.runQuery("ALTER TABLE `$table` MODIFY COMMENT ${sqlStringLiteral(if (json.isEmpty()) "" else serialized)}")
+		tables[table] = Comment(json.takeIf { it.isNotEmpty() })
 	}
 
 	private fun rootTableName(stream: String): String =
@@ -120,6 +118,11 @@ internal class StateComments(
 		const val BOOKMARKS = "bookmarks"
 		private const val STREAM = "stream"
 		private const val TABLE = "table"
+		private const val BOOKMARK = "bookmark"
 		private val mapper: ObjectMapper = jsonMapper { addModule(kotlinModule()) }
+
+		/** A bookmark entry, under any key: an object with `stream`, `table` and `bookmark`. */
+		private fun isBookmarkEntry(value: Any?): Boolean =
+			value is Map<*, *> && value.containsKey(STREAM) && value.containsKey(TABLE) && value.containsKey(BOOKMARK)
 	}
 }

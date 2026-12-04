@@ -75,7 +75,7 @@ class StreamPipelineTest : ShouldSpec({
 			// Strict mockk: any rename of "tickets" or "tickets__tags" would fail (no stub).
 		}
 
-		should("ignores ACTIVE_STREAMS entirely when ignore_active_streams is set") {
+		should("renames no table on ACTIVE_STREAMS when ignore_active_streams is set") {
 			val conn: TargetConnection = mockk {
 				every { listTables() } returns listOf("tickets", "obsolete")
 			}
@@ -294,6 +294,43 @@ class StreamPipelineTest : ShouldSpec({
 
 			out.toString() shouldBe ""
 			queries.queries.filter { it.startsWith("ALTER") } shouldBe emptyList()
+		}
+
+		context("writes the bookmarks of the streams that received a SCHEMA or are listed in ACTIVE_STREAMS only") {
+			listOf(false, true).forEach { ignoreActiveStreams ->
+				should("with ignore_active_streams = $ignoreActiveStreams") {
+					val factory = RecordingStreamProcessorFactory()
+					val config = baseConfig.copy(
+						stateCommentKey = "_singer_state",
+						ignoreActiveStreams = ignoreActiveStreams,
+						extraActiveTables = setOf("users", "products"),
+					)
+					val tables = listOf("users", "orders", "products")
+					val conn: TargetConnection = mockk {
+						every { listTables() } returns tables
+						every { getDatabase() } returns "db"
+					}
+					val queries = conn.captureRunQueries { q ->
+						if (q.startsWith("SELECT name, comment FROM system.tables")) QueryResult(tables.map { listOf(it, "") }, tables.size)
+						else QueryResult(emptyList(), 0)
+					}
+					val out = StringWriter()
+					val input = listOf(
+						"""{"type":"STATE","value":{"bookmarks":{"users":1,"orders":2,"products":3}}}""",
+						"""{"type":"ACTIVE_STREAMS","streams":["orders"]}""",
+						schemaUsers,
+						"""{"type":"STATE","value":{"bookmarks":{"users":1,"orders":2,"products":3}}}""",
+					).joinToString("\n", postfix = "\n").byteInputStream()
+
+					StreamPipeline.forConfig(config, connectionFor(config, conn), streamProcessorFactory = factory.asFactory()).run(input, out)
+
+					out.toString().lines().filter { it.isNotEmpty() } shouldBe List(2) { """{"bookmarks":{}}""" }
+					queries.queries.filter { it.startsWith("ALTER") } shouldBe listOf(
+						"""ALTER TABLE `orders` MODIFY COMMENT '{"_singer_state":{"stream":"orders","table":"orders","bookmark":2}}'""",
+						"""ALTER TABLE `users` MODIFY COMMENT '{"_singer_state":{"stream":"users","table":"users","bookmark":1}}'""",
+					)
+				}
+			}
 		}
 
 		should("propagates cleanFirst from the SCHEMA message to the factory") {

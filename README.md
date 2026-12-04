@@ -84,6 +84,8 @@ The fields available to be specified in the config file.
 * `finalize_concurrency`: Amount of concurrent stream ingestion finalisation, and of concurrent `APPLY DELETED MASK` at the end of the
   run (see `deleted_rows_reclaim_ratio`). Default `3`
 * `extra_active_tables`: List of tables that are considered active even if not present in ACTIVE_STREAMS message. Default `[]`
+* `ignore_active_streams`: ACTIVE_STREAMS messages rename no table, for runs whose catalog holds only some of the streams. The streams
+  they list still count as streams of the run for `state_comment_key`. Default `false`
 * `insert_stream_timeout_sec`: HTTP receive timeout for an open insert stream, in seconds. Default `180`
 * `deletion_batch_size`: Amount of `DELETED_RECORD` messages buffered before issuing a lightweight `DELETE`. The keys of a batch all go in
   that single statement, which must fit in the server's `max_query_size` (256 KiB by default). Default `10000`
@@ -96,28 +98,34 @@ The fields available to be specified in the config file.
 
 ### Bookmarks in table comments
 
-With `state_comment_key` set, the target handles each STATE message as follows, once the pending rows are committed:
+With `state_comment_key` set, the target handles each STATE message that holds `bookmarks` (`{"bookmarks": {"<stream>": <bookmark>, …}}`,
+the usual Singer layout) as follows, once the pending rows are committed:
 
-* Each entry of `bookmarks` (`{"bookmarks": {"<stream>": <bookmark>, …}}`, the usual Singer layout) whose stream has a root table is
-  written into that table's comment when it changed, and removed from the emitted state.
-* An entry whose stream is no longer in `bookmarks` (the tap dropped its bookmark, to sync it from scratch for instance) is removed from
-  the comment of the table it names: the comments always hold the bookmarks of the last state. A state without `bookmarks` changes no
-  comment.
+* The streams of the run are those that received a SCHEMA message, or are listed in an ACTIVE_STREAMS message (even with
+  `ignore_active_streams` set), so far in the run. The comment of each one's root table ends up with a single bookmark entry, under
+  `state_comment_key`, holding the stream's bookmark; or with none when the stream is not in `bookmarks` (the tap dropped its bookmark,
+  to sync it from scratch for instance). The bookmark entries of other keys are removed from it, its other keys are kept. The comment is
+  rewritten only when this changes it. The stream's bookmark is removed from the emitted state.
+* The bookmarks of the other streams whose root table exists are removed from the emitted state too, but their comment is left alone:
+  it keeps the bookmark of the last pipeline that synced them.
 * The bookmarks of the streams whose root table ACTIVE_STREAMS renamed to `_dropped_<table>` in the run are removed from the emitted
   state too: when such a stream comes back, its new table is fully synced.
-* Everything else is emitted as received: other keys (`currently_syncing`…), a state without `bookmarks`, the bookmarks of streams
-  without a table.
+* Everything else is emitted as received: other keys (`currently_syncing`…), the bookmarks of streams without a table.
 
-The comment is a JSON object with one entry per key. Child tables get none:
+A state without `bookmarks` is emitted as received, and changes no comment.
+
+The comment is a JSON object. Its bookmark entry is an object with `stream`, `table` and `bookmark`, under the key of the last pipeline
+that synced the stream. Child tables get none:
 
 ```json
 {"_singer_state": {"stream": "tickets", "table": "tickets", "bookmark": {"updated_at": "2026-01-02T00:00:00Z"}}}
 ```
 
 `table` is the name of the root table the entry was written into: it differs from the stream when the name is over 64 characters,
-shortened with a hash. An entry only counts on the table it names. The target replaces only its own entry, and replaces a comment that is
-not a JSON object. Several pipelines writing into one database use one key each, for instance the name of the table where the
-orchestrator saves their state.
+shortened with a hash. An entry only counts on the table it names. The target keeps the keys of the comment that don't hold a bookmark
+entry, and replaces a comment that is not a JSON object when it writes a bookmark into it. Several pipelines writing into one database use
+one key each, for instance the name of the table where the orchestrator saves their state: a stream synced by several of them gets the
+bookmark of the last one.
 
 To start a run, the orchestrator rebuilds the state from what it saved and from the entries of its key that name the table holding them.
 A table's bookmark therefore lives and dies with it:
