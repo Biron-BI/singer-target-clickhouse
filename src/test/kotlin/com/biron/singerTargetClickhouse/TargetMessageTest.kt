@@ -156,16 +156,28 @@ class TargetMessageTest : ShouldSpec({
 		msg.value shouldBe null
 	}
 
-	should("ACTIVE_STREAMS without streams field defaults to empty list") {
-		aUnderTest().readSingle("""{"type":"ACTIVE_STREAMS"}""")
+	should("ACTIVE_STREAMS with an empty streams array lists no stream") {
+		aUnderTest().readSingle("""{"type":"ACTIVE_STREAMS","streams":[]}""")
 			.shouldBeInstanceOf<TargetMessage.ActiveStreams>()
-			.streams shouldBe emptyList()
+			.streams shouldBe emptySet()
 	}
 
-	should("ACTIVE_STREAMS with non-array streams ignores the field") {
-		aUnderTest().readSingle("""{"type":"ACTIVE_STREAMS","streams":"oops"}""")
-			.shouldBeInstanceOf<TargetMessage.ActiveStreams>()
-			.streams shouldBe emptyList()
+	context("rejects an ACTIVE_STREAMS message without a streams array of strings") {
+		withData(
+			mapOf(
+				"missing" to """{"type":"ACTIVE_STREAMS"}""",
+				"null" to """{"type":"ACTIVE_STREAMS","streams":null}""",
+				"a string" to """{"type":"ACTIVE_STREAMS","streams":"oops"}""",
+				"an object" to """{"type":"ACTIVE_STREAMS","streams":{"tickets":true}}""",
+				"a number item" to """{"type":"ACTIVE_STREAMS","streams":["tickets",1]}""",
+				"a null item" to """{"type":"ACTIVE_STREAMS","streams":["tickets",null]}""",
+				"an array item" to """{"type":"ACTIVE_STREAMS","streams":["tickets",["orders"]]}""",
+			),
+		) { line ->
+			shouldThrow<IllegalStateException> {
+				aUnderTest().readSingle(line)
+			}.message shouldContain "requires a [streams] array of strings"
+		}
 	}
 
 	should("SCHEMA without schema field still produces a Schema with empty schema") {

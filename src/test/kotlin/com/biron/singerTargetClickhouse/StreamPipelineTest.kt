@@ -75,6 +75,20 @@ class StreamPipelineTest : ShouldSpec({
 			// Strict mockk: any rename of "tickets" or "tickets__tags" would fail (no stub).
 		}
 
+		should("fails the run and renames no table on an ACTIVE_STREAMS message without a streams array of strings") {
+			val conn: TargetConnection = mockk {
+				every { listTables() } returns listOf("tickets", "obsolete")
+			}
+
+			val out = StringWriter()
+			val input = """{"type":"ACTIVE_STREAMS","streams":null}""".byteInputStream()
+
+			shouldThrow<IllegalStateException> {
+				StreamPipeline.forConfig(baseConfig, connectionFor(baseConfig, conn)).run(input, out)
+			}.message shouldContain "requires a [streams] array of strings"
+			// Strict mockk: renaming a table would fail on the missing renameObsoleteTable stub.
+		}
+
 		should("renames no table on ACTIVE_STREAMS when ignore_active_streams is set") {
 			val conn: TargetConnection = mockk {
 				every { listTables() } returns listOf("tickets", "obsolete")

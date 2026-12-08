@@ -167,7 +167,7 @@ class TargetMessageParser(
 				acc.stateValue = parser.readValueAs(Any::class.java)
 			}
 
-			"streams" -> acc.streamsList = readStringList(parser)
+			"streams" -> acc.streamsRaw = parser.readValueAs(Any::class.java)
 			"schema" -> acc.schemaValue = parser.readValueAs(Any::class.java)
 			"key_properties" -> acc.keyProperties = readStringList(parser)
 			"clean_first" -> acc.cleanFirst = parser.currentToken == JsonToken.VALUE_TRUE
@@ -209,7 +209,7 @@ class TargetMessageParser(
 		var recordBuffer: TokenBuffer? = null
 		var stateValue: Any? = null
 		var stateSeen: Boolean = false
-		var streamsList: List<String>? = null
+		var streamsRaw: Any? = null
 		var schemaValue: Any? = null
 		var keyProperties: List<String>? = null
 		var cleanFirst: Boolean = false
@@ -225,7 +225,7 @@ class TargetMessageParser(
 			TargetMessage.TYPE_DELETED_RECORD -> TargetMessage.DeletedRecord(requiredStream, requireRecordRow(t))
 			TargetMessage.TYPE_SCHEMA -> buildSchema()
 			TargetMessage.TYPE_STATE -> TargetMessage.State(value = if (stateSeen) stateValue else null)
-			TargetMessage.TYPE_ACTIVE_STREAMS -> TargetMessage.ActiveStreams(streams = streamsList.orEmpty().toSet())
+			TargetMessage.TYPE_ACTIVE_STREAMS -> buildActiveStreams()
 			else -> TargetMessage.Unknown("type=${type ?: "null"}")
 		}
 
@@ -244,6 +244,14 @@ class TargetMessageParser(
 					reader.read(bufParser)
 				}
 			}
+
+		private fun buildActiveStreams(): TargetMessage.ActiveStreams {
+			val items = streamsRaw as? List<*>
+			check(items != null && items.all { it is String }) {
+				"Singer message of type=${TargetMessage.TYPE_ACTIVE_STREAMS} requires a [streams] array of strings, got: $streamsRaw"
+			}
+			return TargetMessage.ActiveStreams(streams = items.filterIsInstance<String>().toSet())
+		}
 
 		private fun buildSchema(): TargetMessage.Schema {
 			val schema = schemaValue?.let { objectMapper.convertValue(it, JsonSchema::class.java) } ?: JsonSchema()
