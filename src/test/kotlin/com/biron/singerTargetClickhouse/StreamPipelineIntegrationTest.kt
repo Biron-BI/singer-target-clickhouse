@@ -464,6 +464,59 @@ class StreamPipelineIntegrationTest : ShouldSpec({
 			}
 		}
 
+		context("ACTIVE_STREAMS") {
+			fun schema(stream: String) = mapOf(
+				"type" to "SCHEMA",
+				"stream" to stream,
+				"schema" to mapOf(
+					"type" to listOf("null", "object"),
+					"properties" to mapOf(
+						"id" to mapOf("type" to listOf("integer")),
+						"tags" to mapOf(
+							"type" to listOf("null", "array"),
+							"items" to mapOf("type" to "object", "properties" to mapOf("name" to mapOf("type" to "string"))),
+						),
+					),
+				),
+				"key_properties" to listOf("id"),
+			)
+
+			fun record(stream: String, id: Int) =
+				mapOf("type" to "RECORD", "stream" to stream, "record" to mapOf("id" to id, "tags" to listOf(mapOf("name" to "t$id"))))
+
+			fun activeStreams(vararg streams: String) = mapOf("type" to "ACTIVE_STREAMS", "streams" to streams.toList())
+
+			should("keep the shortened root and child tables of an active stream with a long name") {
+				val longStream = "opportunity_line_item_schedules_" + "x".repeat(40)
+				runTargetOn(listOf(schema(longStream), record(longStream, 1), schema("obsolete")))
+				val longStreamTables = showTables() - setOf("obsolete", "obsolete__tags")
+				longStreamTables.map { it.length } shouldBe listOf(64, 64)
+
+				runTargetOn(listOf(activeStreams(longStream)))
+
+				showTables() shouldContainExactlyInAnyOrder longStreamTables + listOf("_dropped_obsolete", "_dropped_obsolete__tags")
+			}
+
+			should("rename back the tables of a stream whose SCHEMA comes after ACTIVE_STREAMS renamed them as dropped") {
+				runTargetOn(listOf(schema("tickets"), record("tickets", 1), schema("obsolete")))
+
+				runTargetOn(listOf(activeStreams(), schema("tickets"), record("tickets", 2)))
+
+				showTables() shouldContainExactlyInAnyOrder listOf("tickets", "tickets__tags", "_dropped_obsolete", "_dropped_obsolete__tags")
+				queryRows("select id from $db.tickets order by id") shouldBe listOf("1", "2")
+				queryRows("select name from $db.tickets__tags order by name") shouldBe listOf("t1", "t2")
+			}
+
+			should("keep the tables of a stream that received a SCHEMA in the run, even when ACTIVE_STREAMS does not list it") {
+				runTargetOn(listOf(schema("tickets"), schema("obsolete")))
+
+				runTargetOn(listOf(schema("tickets"), record("tickets", 1), activeStreams(), record("tickets", 2)))
+
+				showTables() shouldContainExactlyInAnyOrder listOf("tickets", "tickets__tags", "_dropped_obsolete", "_dropped_obsolete__tags")
+				queryRows("select id from $db.tickets order by id") shouldBe listOf("1", "2")
+			}
+		}
+
 		should("should throw if schema already exists and new has different columns with incompatible type") {
 			runTarget("stream_vanilla.jsonl")
 			shouldThrow<Exception> { runTarget("stream_vanilla_with_incompatible_update.jsonl") }
@@ -1209,6 +1262,19 @@ class StreamPipelineIntegrationTest : ShouldSpec({
 
 			comment("tickets_bak") shouldBe stateComment("tickets", "1")
 			comment("tickets") shouldBe stateComment("tickets", "2")
+		}
+
+		should("keep the bookmark of a stream whose SCHEMA comes after ACTIVE_STREAMS renamed its table as dropped") {
+			runTargetOn(listOf(schema("tickets"), record("tickets", 1), state("tickets" to 1)), config)
+
+			val result = runTargetOn(
+				listOf(activeStreams(), state("tickets" to 1), schema("tickets"), record("tickets", 2), state("tickets" to 2)),
+				config,
+			)
+
+			showTables() shouldContainExactlyInAnyOrder listOf("tickets", "tickets__tags")
+			comment("tickets") shouldBe stateComment("tickets", "2")
+			result.stateFile.readLines() shouldBe List(2) { """{"bookmarks":{},"currently_syncing":null}""" }
 		}
 
 		should("drop from the state the bookmark of a stream whose table ACTIVE_STREAMS renamed as dropped") {

@@ -170,6 +170,24 @@ class StreamPipelineTest : ShouldSpec({
 			StreamPipeline.forConfig(baseConfig, connectionFor(baseConfig, conn)).run(input, out)
 			// Strict mockk: any rename of "foo__bar" would fail (no stub).
 		}
+
+		should("keeps the shortened root and child tables of an active stream with a long name") {
+			val longStream = "opportunity_line_item_schedules_" + "x".repeat(40)
+			val conn: TargetConnection = mockk {
+				every { listTables() } returns listOf(
+					escapeIdentifier(longStream).removeSurrounding("`"),
+					escapeIdentifier("${longStream}__tags").removeSurrounding("`"),
+					"obsolete",
+				)
+				every { renameObsoleteTable("obsolete") } returns QueryResult(emptyList(), 0)
+			}
+
+			val out = StringWriter()
+			val input = """{"type":"ACTIVE_STREAMS","streams":["$longStream"]}""".byteInputStream()
+
+			StreamPipeline.forConfig(baseConfig, connectionFor(baseConfig, conn)).run(input, out)
+			// Strict mockk: any rename of the long stream's tables would fail (no stub).
+		}
 	}
 
 	context("StreamPipeline dispatch (with injected fake factory)") {
@@ -204,6 +222,48 @@ class StreamPipelineTest : ShouldSpec({
 
 			factory.invocations.map { it.stream } shouldBe listOf("users", "orders")
 			factory.invocations.all { !it.cleanFirst } shouldBe true
+		}
+
+		/**
+		 * A connection whose database holds [tables], which ACTIVE_STREAMS may rename to `_dropped_`, and with [restorable] back.
+		 * Strict mockk: renaming a table back fails the test unless [restorable].
+		 */
+		fun TargetConnection.holding(tables: MutableList<String>, restorable: Boolean = false) {
+			every { listTables() } answers { tables.toList() }
+			every { renameObsoleteTable(any()) } answers {
+				tables[tables.indexOf(firstArg())] = "_dropped_${firstArg<String>()}"
+				QueryResult(emptyList(), 0)
+			}
+			if (restorable) every { restoreDroppedTable(any()) } answers {
+				tables[tables.indexOf("_dropped_${firstArg<String>()}")] = firstArg()
+				QueryResult(emptyList(), 0)
+			}
+			captureRunQueries()
+		}
+
+		should("gives a SCHEMA the tables left after ACTIVE_STREAMS renamed some as dropped") {
+			val factory = RecordingStreamProcessorFactory()
+			val tables = mutableListOf("users", "orders")
+			runWith(factory, """{"type":"ACTIVE_STREAMS","streams":["users"]}""", schemaUsers) { holding(tables) }
+
+			factory.invocations.single().existingTables shouldBe listOf("users", "_dropped_orders")
+		}
+
+		should("renames back the tables of a stream whose SCHEMA comes after ACTIVE_STREAMS renamed them as dropped") {
+			val factory = RecordingStreamProcessorFactory()
+			val tables = mutableListOf("users", "orders")
+			runWith(factory, """{"type":"ACTIVE_STREAMS","streams":["users"]}""", schemaOrders) { holding(tables, restorable = true) }
+
+			factory.invocations.single().existingTables shouldBe listOf("users", "orders")
+			tables shouldBe listOf("users", "orders")
+		}
+
+		should("keeps the tables of a stream that received a SCHEMA in the run, even when ACTIVE_STREAMS does not list it") {
+			val factory = RecordingStreamProcessorFactory()
+			val tables = mutableListOf("users", "orders", "obsolete")
+			runWith(factory, schemaOrders, """{"type":"ACTIVE_STREAMS","streams":["users"]}""") { holding(tables) }
+
+			tables shouldBe listOf("users", "orders", "_dropped_obsolete")
 		}
 
 		should("dispatches RECORD messages to the per-stream processor") {

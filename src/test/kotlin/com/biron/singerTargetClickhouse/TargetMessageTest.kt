@@ -180,6 +180,12 @@ class TargetMessageTest : ShouldSpec({
 		}
 	}
 
+	should("rejects a SCHEMA whose stream name contains the subtable separator") {
+		shouldThrow<IllegalStateException> {
+			aUnderTest().readSingle("""{"type":"SCHEMA","stream":"foo__bar","schema":{"type":"object","properties":{"id":{"type":"integer"}}},"key_properties":["id"]}""")
+		}.message shouldContain "stream name [foo__bar] containing the subtable separator [__]"
+	}
+
 	should("SCHEMA without schema field still produces a Schema with empty schema") {
 		val msg = aUnderTest().readSingle("""{"type":"SCHEMA","stream":"u","key_properties":[]}""")
 			.shouldBeInstanceOf<TargetMessage.Schema>()

@@ -105,6 +105,11 @@ class ClickhouseConnection internal constructor(
 		return runQuery(jdbc, "RENAME TABLE `$table` TO `${TargetConnection.DROPPED_TABLE_PREFIX}$table`", 2)
 	}
 
+	override fun restoreDroppedTable(table: String): QueryResult {
+		logger.info { "[$table] Renaming ${TargetConnection.DROPPED_TABLE_PREFIX}$table back to $table" }
+		return runQuery(jdbc, "RENAME TABLE `${TargetConnection.DROPPED_TABLE_PREFIX}$table` TO `$table`", 2)
+	}
+
 	// Each insert gets its own HttpClient, owned by the returned writer and closed with it.
 	// Reasoning: JDK HttpClient pools HTTP/1.1 connections without probing liveness, while
 	// ClickHouse closes idle keep-alive sockets after ~10s. A shared pool would eventually

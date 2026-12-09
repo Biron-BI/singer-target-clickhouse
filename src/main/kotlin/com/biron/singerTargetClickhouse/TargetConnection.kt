@@ -37,6 +37,10 @@ interface TargetConnection {
 	fun removeColumn(table: String, existing: Column): Either<RemoveColumnError, Unit>
 	fun updateColumn(table: String, existing: Column, newCol: Column): Either<UpdateColumnError, Unit>
 	fun renameObsoleteTable(table: String): QueryResult
+
+	/** Gives back its name to [table], renamed by [renameObsoleteTable]. */
+	fun restoreDroppedTable(table: String): QueryResult
+
 	fun openRowWriter(query: String): RowWriter
 
 	/** Partition key of [table] as ClickHouse reports it, empty when the table is not partitioned. */

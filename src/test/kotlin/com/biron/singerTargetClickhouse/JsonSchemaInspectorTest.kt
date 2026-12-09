@@ -713,4 +713,34 @@ class JsonSchemaInspectorTest : ShouldSpec({
 			escaped.endsWith("`") shouldBe true
 		}
 	}
+
+	context("isStreamTable") {
+		fun tableName(id: String) = escapeIdentifier(id).removeSurrounding("`")
+		// Over 64 characters: its root and child table names are shortened, and keep only its first 27 characters.
+		val longStream = "opportunity_line_item_schedules_" + "x".repeat(40)
+
+		should("match the root and child tables of a stream") {
+			isStreamTable("tickets", "tickets", "__") shouldBe true
+			isStreamTable("tickets__tags", "tickets", "__") shouldBe true
+			isStreamTable("tickets__tags__items", "tickets", "__") shouldBe true
+			isStreamTable(tableName("tickets__" + "c".repeat(70)), "tickets", "__") shouldBe true
+		}
+
+		should("match the shortened root and child tables of a stream with a long name") {
+			isStreamTable(tableName(longStream), longStream, "__") shouldBe true
+			isStreamTable(tableName("${longStream}__tags"), longStream, "__") shouldBe true
+		}
+
+		should("not match the tables of another stream") {
+			isStreamTable("tickets", "orders", "__") shouldBe false
+			isStreamTable("tickets_archive", "tickets", "__") shouldBe false
+			isStreamTable("tickets__tags", "tickets", "::") shouldBe false
+			isStreamTable(tableName("tickets__" + "c".repeat(70)), "orders", "__") shouldBe false
+			isStreamTable(tableName("opportunity_line_items_" + "y".repeat(50)), longStream, "__") shouldBe false
+		}
+
+		should("match a shortened table of another stream whose name starts with the same 27 characters") {
+			isStreamTable(tableName("opportunity_line_item_schedules_" + "y".repeat(40)), longStream, "__") shouldBe true
+		}
+	}
 })

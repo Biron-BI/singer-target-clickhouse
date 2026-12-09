@@ -74,15 +74,34 @@ private fun formatLevelIndexColumn(level: Int): String = "_level_${level}_index"
 fun formatRootPKColumn(prop: String): String = "_root_$prop"
 private fun formatParentPKColumn(prop: String): String = "_parent_$prop"
 
+/** A longer identifier is shortened to its first characters, a hash of the whole and its last characters. */
+private const val MAX_IDENTIFIER_LENGTH = 64
+private const val SHORTENED_IDENTIFIER_HASH_LENGTH = 10
+private const val SHORTENED_IDENTIFIER_SUFFIX_LENGTH = 27
+private const val SHORTENED_IDENTIFIER_PREFIX_LENGTH =
+	MAX_IDENTIFIER_LENGTH - SHORTENED_IDENTIFIER_HASH_LENGTH - SHORTENED_IDENTIFIER_SUFFIX_LENGTH
+
 fun escapeIdentifier(id: String, subtableSeparator: String = "__"): String =
 	id.replace(NESTED_SUB_OBJECT_SEPARATOR, subtableSeparator)
 		.let {
-			if (it.length > 64) {
-				val uid = sha1Hex(it).substring(0, 10)
-				it.substring(0, 64 - uid.length - 27) + uid + it.substring(it.length - 27)
+			if (it.length > MAX_IDENTIFIER_LENGTH) {
+				val uid = sha1Hex(it).substring(0, SHORTENED_IDENTIFIER_HASH_LENGTH)
+				it.substring(0, SHORTENED_IDENTIFIER_PREFIX_LENGTH) + uid + it.substring(it.length - SHORTENED_IDENTIFIER_SUFFIX_LENGTH)
 			} else it
 		}
 		.let { "`$it`" }
+
+/**
+ * Whether [table] is the root table or a child table of [stream], from their names only. A shortened child table name
+ * keeps only the first characters of `<stream><separator>`: a shortened table of another stream whose name starts with
+ * the same characters counts too.
+ */
+fun isStreamTable(table: String, stream: String, subtableSeparator: String): Boolean {
+	if (table == escapeIdentifier(stream, subtableSeparator).removeSurrounding("`")) return true
+	val childPrefix = stream + subtableSeparator
+	return table.startsWith(childPrefix) ||
+		(table.length == MAX_IDENTIFIER_LENGTH && table.startsWith(childPrefix.take(SHORTENED_IDENTIFIER_PREFIX_LENGTH)))
+}
 
 private fun sha1Hex(input: String): String =
 	MessageDigest.getInstance("SHA-1").digest(input.toByteArray())

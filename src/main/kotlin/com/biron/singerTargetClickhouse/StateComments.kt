@@ -37,7 +37,7 @@ internal class StateComments(
 	 */
 	private val tables = HashMap<String, Comment>()
 
-	/** Root tables this run renamed to `_dropped_`: their stream left the source, so its bookmark leaves the state. */
+	/** Root tables this run renamed to `_dropped_`, and not back: their stream left the source, so its bookmark leaves the state. */
 	private val renamedTables = HashSet<String>()
 
 	/** The streams of the run, with their root table name: the only ones whose comment the target changes. */
@@ -55,6 +55,11 @@ internal class StateComments(
 	fun tableRenamed(table: String) {
 		tables.remove(table)
 		renamedTables += table
+	}
+
+	/** [table], renamed to `_dropped_` earlier in the run, got its name back: the next [reload] brings back its comment. */
+	fun tableRestored(table: String) {
+		renamedTables -= table
 	}
 
 	/** [streams] received a SCHEMA, or are listed in an ACTIVE_STREAMS message: they are streams of the run. */

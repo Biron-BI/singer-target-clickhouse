@@ -77,7 +77,7 @@ The fields available to be specified in the config file.
 #### Optional fields
 
 * `logging_level` Default to `"INFO"`
-* `subtable_separator` Default to `"__"`
+* `subtable_separator` Default to `"__"`. A stream name must not contain it: the run fails on a SCHEMA whose stream name does
 * `translate_values`: Whether fields should be parsed again to allow conversion of specific values, e.g. `True` accepted as `true`. Default
   `false`
 * `batch_size`: Amount of records to read before sending to clickhouse. Default `100`
@@ -108,8 +108,8 @@ the usual Singer layout) as follows, once the pending rows are committed:
   rewritten only when this changes it. The stream's bookmark is removed from the emitted state.
 * The bookmarks of the other streams whose root table exists are removed from the emitted state too, but their comment is left alone:
   it keeps the bookmark of the last pipeline that synced them.
-* The bookmarks of the streams whose root table ACTIVE_STREAMS renamed to `_dropped_<table>` in the run are removed from the emitted
-  state too: when such a stream comes back, its new table is fully synced.
+* The bookmarks of the streams whose root table ACTIVE_STREAMS renamed to `_dropped_<table>` in the run, and not back, are removed from
+  the emitted state too: when such a stream comes back in a later run, its new table is fully synced.
 * Everything else is emitted as received: other keys (`currently_syncing`…), the bookmarks of streams without a table.
 
 A state without `bookmarks` is emitted as received, and changes no comment.
@@ -147,6 +147,14 @@ The target's ClickHouse user needs the `ALTER MODIFY COMMENT` privilege.
 
 Several features are supported that are not standard to the singer Spec:
 
+* **Active streams** : An `ACTIVE_STREAMS` message, `{"type": "ACTIVE_STREAMS", "streams": ["<stream>", …]}`, lists the streams of the
+  source (`streams` must be an array of strings, else the run fails). The target renames the other tables of the database to
+  `_dropped_<table>`, except the `_dropped_` and `_archived_` ones, `extra_active_tables`, and the tables of the streams that received a
+  SCHEMA earlier in the run. A stream's tables are its root table and the tables whose name starts with `<stream><subtable_separator>`.
+  A table name over 64 characters is shortened, and keeps only its first 27 characters: a shortened table whose name starts with the
+  first 27 characters of `<stream><subtable_separator>` counts as one of the stream's, even when it belongs to another stream whose name
+  starts the same way. A SCHEMA received later in the run for a stream whose tables were renamed
+  gives them back their name, since the tap then syncs the stream from its bookmark. `ignore_active_streams` turns the renames off.
 * **Update schemas** : Pass the repeatable CLI option ` --update-streams <stream>` to specify streams for which you want to recreate
   tables (root and children).
 * **Clean first** : Specify `clean_first: true` in SCHEMA messages to wipe table content before each ingestion.

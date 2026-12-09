@@ -163,7 +163,7 @@ class StreamPipeline private constructor(
 			is TargetMessage.ActiveStreams -> {
 				// Even when ignore_active_streams is set: it only turns off the renames, the listed streams are still synced.
 				state.stateComments?.streamsInRun(msg.streams)
-				if (!config.ignoreActiveStreams) handleActiveStreams(msg, state)
+				if (!config.ignoreActiveStreams) handleActiveStreams(msg, processors.keys, state)
 			}
 			is TargetMessage.Unknown -> logger.warn {
 				"Message type not handled at line $lineCount starting with [${msg.raw.take(50)}]"
@@ -183,7 +183,9 @@ class StreamPipeline private constructor(
 		logger.info { "[${msg.stream}]: Received schema message." }
 		state.stateComments?.streamsInRun(listOf(msg.stream))
 		val meta = msg.meta
-		state.runTables += streamTableNames(meta)
+		val tables = streamTableNames(meta)
+		restoreDroppedTables(msg.stream, tables, state)
+		state.runTables += tables
 		if (state.consumeReplaceFor(meta.prop)) {
 			logger.info { "[${meta.prop}]: dropping root and children tables" }
 			dropStreamTablesQueries(meta).forEach { ch.runQuery(it) }
@@ -214,15 +216,40 @@ class StreamPipeline private constructor(
 		output.flush()
 	}
 
-	private fun handleActiveStreams(msg: TargetMessage.ActiveStreams, state: ProcessingState) {
-		ch.listTables().forEach { table ->
-			if (table.startsWith(TargetConnection.DROPPED_TABLE_PREFIX)) return@forEach
-			if (table.startsWith(TargetConnection.ARCHIVED_TABLE_PREFIX)) return@forEach
-			if (table in config.extraActiveTables) return@forEach
-			if (table in msg.streams || table.substringBefore(config.subtableSeparator) in msg.streams) return@forEach
+	/** [schemaStreams] received a SCHEMA in the run: the run writes into their tables, which stay even when [msg] does not list them. */
+	private fun handleActiveStreams(msg: TargetMessage.ActiveStreams, schemaStreams: Set<String>, state: ProcessingState) {
+		(schemaStreams - msg.streams).takeIf { it.isNotEmpty() }?.let { unlisted ->
+			logger.warn { "ACTIVE_STREAMS does not list ${unlisted.joinToString()}, which received a SCHEMA in this run: keeping their tables." }
+		}
+		val activeStreams = msg.streams + schemaStreams
+		val obsoleteTables = ch.listTables().filterNot { table ->
+			table.startsWith(TargetConnection.DROPPED_TABLE_PREFIX) ||
+				table.startsWith(TargetConnection.ARCHIVED_TABLE_PREFIX) ||
+				table in config.extraActiveTables ||
+				activeStreams.any { isStreamTable(table, it, config.subtableSeparator) }
+		}
+		obsoleteTables.forEach { table ->
 			ch.renameObsoleteTable(table)
+			state.droppedTables += table
 			state.stateComments?.tableRenamed(table)
 		}
+		if (obsoleteTables.isNotEmpty()) state.refreshExistingTables(ch)
+	}
+
+	/**
+	 * Gives back their name to the [tables] of [stream] that ACTIVE_STREAMS renamed to `_dropped_` earlier in the run: the tap
+	 * contradicts itself, and syncs the stream from its bookmark, which counts on the rows they hold.
+	 */
+	private fun restoreDroppedTables(stream: String, tables: List<String>, state: ProcessingState) {
+		val dropped = tables.filter { it in state.droppedTables }
+		if (dropped.isEmpty()) return
+		logger.warn { "[$stream]: received a SCHEMA after ACTIVE_STREAMS renamed its tables as dropped in this run: renaming them back." }
+		dropped.forEach { table ->
+			ch.restoreDroppedTable(table)
+			state.droppedTables -= table
+			state.stateComments?.tableRestored(table)
+		}
+		state.refreshExistingTables(ch)
 	}
 }
 
@@ -245,6 +272,9 @@ private class ProcessingState(
 ) {
 	/** Root and child tables of every SCHEMA message received: the only ones whose deleted rows the run may reclaim. */
 	val runTables: MutableSet<String> = linkedSetOf()
+
+	/** Tables ACTIVE_STREAMS renamed to `_dropped_` in the run, and not back, under their former name. */
+	val droppedTables: MutableSet<String> = hashSetOf()
 
 	fun consumeReplaceFor(stream: String): Boolean =
 		streamsToReplace.remove(stream)

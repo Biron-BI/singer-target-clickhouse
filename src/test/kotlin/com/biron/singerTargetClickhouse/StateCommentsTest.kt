@@ -187,6 +187,18 @@ class StateCommentsTest : ShouldSpec({
 		db.alters.shouldBeEmpty()
 	}
 
+	should("settle the bookmark of a table renamed as dropped then back, from its comment") {
+		val db = Database("legacy" to stateComment("legacy", "1"))
+		val comments = stateComments(db, "legacy")
+		comments.tableRenamed("legacy")
+
+		comments.tableRestored("legacy")
+		comments.reload()
+
+		comments.moveBookmarks(mapOf("bookmarks" to mapOf("legacy" to 2))) shouldBe mapOf("bookmarks" to emptyMap<String, Any>())
+		db.alters shouldContainExactly listOf(alter("legacy", stateComment("legacy", "2")))
+	}
+
 	should("find the root table of a stream whose name is too long for a table name") {
 		val stream = "a_very_long_stream_name_that_goes_well_beyond_the_sixty_four_characters"
 		val table = escapeIdentifier(stream).removeSurrounding("`")
