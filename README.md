@@ -77,7 +77,10 @@ The fields available to be specified in the config file.
 #### Optional fields
 
 * `logging_level` Default to `"INFO"`
-* `subtable_separator` Default to `"__"`. A stream name must not contain it: the run fails on a SCHEMA whose stream name does
+* `subtable_separator` Default to `"__"`. A child table is named `<parent table><subtable_separator><property>`, so a stream whose
+  name contains the separator, `A__B`, has the root table name of the child table that the property `B` of stream `A` makes. The run
+  fails on a SCHEMA one of whose tables is already a table of another stream of the run. A clash with a stream that another pipeline
+  syncs into the same database goes unnoticed.
 * `translate_values`: Whether fields should be parsed again to allow conversion of specific values, e.g. `True` accepted as `true`. Default
   `false`
 * `batch_size`: Amount of records to read before sending to clickhouse. Default `100`
@@ -150,8 +153,8 @@ Several features are supported that are not standard to the singer Spec:
 * **Active streams** : An `ACTIVE_STREAMS` message, `{"type": "ACTIVE_STREAMS", "streams": ["<stream>", …]}`, lists the streams of the
   source (`streams` must be an array of strings, else the run fails). The target renames the other tables of the database to
   `_dropped_<table>`, except the `_dropped_` and `_archived_` ones, `extra_active_tables`, and the tables of the streams that received a
-  SCHEMA earlier in the run. A stream's tables are its root table and the tables whose name starts with `<stream><subtable_separator>`.
-  A table name over 64 characters is shortened, and keeps only its first 27 characters: a shortened table whose name starts with the
+  SCHEMA earlier in the run. A stream's tables are its root table and the tables whose name starts with `<stream><subtable_separator>`:
+  while `A` is listed, the tables of a stream `A__B` stay even when `A__B` is not. A table name over 64 characters is shortened, and keeps only its first 27 characters: a shortened table whose name starts with the
   first 27 characters of `<stream><subtable_separator>` counts as one of the stream's, even when it belongs to another stream whose name
   starts the same way. A SCHEMA received later in the run for a stream whose tables were renamed
   gives them back their name, since the tap then syncs the stream from its bookmark. `ignore_active_streams` turns the renames off.

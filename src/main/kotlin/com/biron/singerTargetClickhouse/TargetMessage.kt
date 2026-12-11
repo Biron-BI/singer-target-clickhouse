@@ -254,10 +254,6 @@ class TargetMessageParser(
 		}
 
 		private fun buildSchema(): TargetMessage.Schema {
-			// Else its tables could take the names of another stream's child tables.
-			check(subtableSeparator.isEmpty() || subtableSeparator !in requiredStream) {
-				"Singer message of type=${TargetMessage.TYPE_SCHEMA} has a stream name [$requiredStream] containing the subtable separator [$subtableSeparator]"
-			}
 			val schema = schemaValue?.let { objectMapper.convertValue(it, JsonSchema::class.java) } ?: JsonSchema()
 			val keyProperties = keyProperties.orEmpty()
 			val allKeyProperties = (allKeyPropertiesRaw as? Map<*, *>)?.let(::parseKeyProperties) ?: SchemaKeyProperties.empty

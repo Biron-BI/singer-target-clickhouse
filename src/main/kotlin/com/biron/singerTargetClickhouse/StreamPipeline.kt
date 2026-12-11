@@ -74,7 +74,7 @@ class StreamPipeline private constructor(
 
 		errSink.thrownOrNull()?.let { throw it }
 		inParallel(processors.values) { it.finalizeProcessing() }
-		reclaimDeletedRows(state.runTables)
+		reclaimDeletedRows(state.runTables.keys)
 	}
 
 	/** After the finalize step, whose OPTIMIZE already dropped the deleted rows of the parts it merged. */
@@ -184,8 +184,9 @@ class StreamPipeline private constructor(
 		state.stateComments?.streamsInRun(listOf(msg.stream))
 		val meta = msg.meta
 		val tables = streamTableNames(meta)
+		checkNoTableOfAnotherStream(msg.stream, tables, state)
 		restoreDroppedTables(msg.stream, tables, state)
-		state.runTables += tables
+		tables.forEach { state.runTables[it] = msg.stream }
 		if (state.consumeReplaceFor(meta.prop)) {
 			logger.info { "[${meta.prop}]: dropping root and children tables" }
 			dropStreamTablesQueries(meta).forEach { ch.runQuery(it) }
@@ -195,6 +196,15 @@ class StreamPipeline private constructor(
 		state.refreshExistingTables(ch)
 		// The root table may have just been created or recreated (`--update-streams`, `clean_first`) without a comment.
 		state.stateComments?.reload()
+	}
+
+	private fun checkNoTableOfAnotherStream(stream: String, tables: List<String>, state: ProcessingState) {
+		tables.forEach { table ->
+			val owner = state.runTables[table]
+			check(owner == null || owner == stream) {
+				"[$stream]: its table `$table` is already a table of stream [$owner] in this run: the two streams would write into the same table"
+			}
+		}
 	}
 
 	private fun handleState(
@@ -270,8 +280,8 @@ private class ProcessingState(
 	/** Null unless `state_comment_key` is set. */
 	val stateComments: StateComments?,
 ) {
-	/** Root and child tables of every SCHEMA message received: the only ones whose deleted rows the run may reclaim. */
-	val runTables: MutableSet<String> = linkedSetOf()
+	/** Root and child tables of every SCHEMA message received, with their stream: the only tables whose deleted rows the run may reclaim. */
+	val runTables: MutableMap<String, String> = linkedMapOf()
 
 	/** Tables ACTIVE_STREAMS renamed to `_dropped_` in the run, and not back, under their former name. */
 	val droppedTables: MutableSet<String> = hashSetOf()

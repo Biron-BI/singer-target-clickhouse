@@ -407,6 +407,39 @@ class StreamPipelineTest : ShouldSpec({
 			}
 		}
 
+		context("stream names containing the subtable separator") {
+			// The property `roles` of `users` makes the child table `users__roles`.
+			val schemaUsersWithRoles = """{"type":"SCHEMA","stream":"users","schema":{"type":["null","object"],""" +
+				""""properties":{"id":{"type":"integer"},"roles":{"type":"array","items":{"type":"string"}}}},"key_properties":["id"]}"""
+			val schemaUsersRoles = schema("users__roles")
+
+			should("accepts a stream whose tables are not tables of another stream of the run") {
+				val factory = RecordingStreamProcessorFactory()
+				runWith(factory, schemaUsers, schemaUsersRoles, schemaUsers)
+
+				factory.invocations.map { it.stream } shouldBe listOf("users", "users__roles", "users")
+			}
+
+			listOf(
+				Triple(schemaUsersWithRoles, schemaUsersRoles, "[users__roles]: its table `users__roles` is already a table of stream [users]"),
+				Triple(schemaUsersRoles, schemaUsersWithRoles, "[users]: its table `users__roles` is already a table of stream [users__roles]"),
+			).forEach { (first, second, message) ->
+				should("fails the run before touching the tables of a SCHEMA, on: $message") {
+					val factory = RecordingStreamProcessorFactory()
+					val conn: TargetConnection = mockk {
+						every { listTables() } returns emptyList()
+					}
+					val out = StringWriter()
+					val input = "$first\n$second\n".byteInputStream()
+
+					shouldThrow<IllegalStateException> {
+						StreamPipeline.forConfig(baseConfig, connectionFor(baseConfig, conn), streamProcessorFactory = factory.asFactory()).run(input, out)
+					}.message shouldContain message
+					factory.invocations shouldHaveSize 1
+				}
+			}
+		}
+
 		should("propagates cleanFirst from the SCHEMA message to the factory") {
 			val factory = RecordingStreamProcessorFactory()
 			runWith(factory, schema("users", cleanFirst = true))
